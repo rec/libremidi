@@ -51,6 +51,13 @@ MMRESULT unprepare(HMIDIOUT, MIDIHDR*, UINT)
 }
 MMRESULT long_msg(HMIDIOUT, MIDIHDR*, UINT) { return long_msg_result; }
 
+DWORD short_packet{};
+MMRESULT short_msg(HMIDIOUT, DWORD packet)
+{
+  short_packet = packet;
+  return MMSYSERR_NOERROR;
+}
+
 void script(std::initializer_list<MMRESULT> results)
 {
   opens = closes = resets = warnings = 0;
@@ -75,6 +82,7 @@ void check(bool ok, const char* what)
 #define midiOutPrepareHeader prepare
 #define midiOutUnprepareHeader unprepare
 #define midiOutLongMsg long_msg
+#define midiOutShortMsg short_msg
 #define midiOutGetNumDevs() 0u
 #include <libremidi/backends/winmm/midi_out.hpp>
 #undef midiOutOpen
@@ -83,6 +91,7 @@ void check(bool ok, const char* what)
 #undef midiOutPrepareHeader
 #undef midiOutUnprepareHeader
 #undef midiOutLongMsg
+#undef midiOutShortMsg
 #undef midiOutGetNumDevs
 
 int main()
@@ -178,6 +187,19 @@ int main()
   }
   check(closes == 2 && resets == 1, "destructor gives up after one retry");
   check(warnings == 1, "a close failure in the destructor is not silent");
+
+  script({});
+  {
+    midi_out_winmm sender{{}, {}};
+    check(sender.do_open(0) == ok, "open");
+    const unsigned char note[]{0x90, 60, 100}, program[]{0xC0, 42}, clock[]{0xF8};
+    check(sender.send_message(note, sizeof(note)) == ok && short_packet == 0x00643C90,
+          "three-byte message has a zero high byte");
+    check(sender.send_message(program, sizeof(program)) == ok && short_packet == 0x00002AC0,
+          "two-byte message has zero padding");
+    check(sender.send_message(clock, sizeof(clock)) == ok && short_packet == 0x000000F8,
+          "one-byte message has zero padding");
+  }
 
   // The header of a sysex is on the stack: it never stays prepared.
   script({});

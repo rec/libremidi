@@ -155,7 +155,7 @@ public:
       }
 
       // Pack MIDI bytes into double word.
-      DWORD packet;
+      DWORD packet{};
       std::copy_n(message, size, (unsigned char*)&packet);
 
       // Send the message immediately.
