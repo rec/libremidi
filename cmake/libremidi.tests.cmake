@@ -1,6 +1,6 @@
 # Needs neither Catch2 nor the libremidi target.
 if(LIBREMIDI_HAS_WINMM)
-  foreach(_test winmm_output_lifetime winmm_input_lifetime)
+  foreach(_test winmm_output_lifetime winmm_input_lifetime winmm_discovery)
     add_executable(${_test}_test tests/unit/${_test}.cpp)
     target_compile_features(${_test}_test PRIVATE cxx_std_20)
     target_include_directories(${_test}_test PRIVATE "${PROJECT_SOURCE_DIR}/include")

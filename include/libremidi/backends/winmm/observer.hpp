@@ -3,7 +3,9 @@
 #include <libremidi/backends/winmm/helpers.hpp>
 #include <libremidi/detail/observer.hpp>
 
+#include <atomic>
 #include <thread>
+#include <unordered_map>
 
 NAMESPACE_LIBREMIDI
 {
@@ -95,75 +97,58 @@ protected:
     }
   }
 
-  input_port to_in_port_info(std::size_t index) const noexcept
-  {
-    MIDIINCAPS deviceCaps;
-    midiInGetDevCaps(index, &deviceCaps, sizeof(MIDIINCAPS));
-
-    auto rawName = ConvertToUTF8(deviceCaps.szPname);
-    auto portName = rawName;
-    MakeUniqueInPortName(portName, index);
-
-    return {
-        {.api = libremidi::API::WINDOWS_MM,
-         .client = 0,
-         .device
-         = usb_device_identifier{.vendor_id = deviceCaps.wMid, .product_id = deviceCaps.wPid},
-         .port = index,
-         .manufacturer = "",
-         .device_name = "",
-         .port_name = rawName,
-         .display_name = portName,
-         .type = transport_type::hardware}};
-  }
-
-  output_port to_out_port_info(std::size_t index) const noexcept
-  {
-    MIDIOUTCAPS deviceCaps;
-    midiOutGetDevCaps(index, &deviceCaps, sizeof(MIDIOUTCAPS));
-
-    auto rawName = ConvertToUTF8(deviceCaps.szPname);
-    auto portName = rawName;
-    MakeUniqueOutPortName(portName, index);
-
-    return {
-        {.api = libremidi::API::WINDOWS_MM,
-         .client = 0,
-         .device
-         = usb_device_identifier{.vendor_id = deviceCaps.wMid, .product_id = deviceCaps.wPid},
-         .port = index,
-         .manufacturer = "",
-         .device_name = "",
-         .port_name = rawName,
-         .display_name = portName,
-         .type = transport_type::hardware}};
-  }
-
   template <bool Input>
   auto get_port_list() const noexcept
       -> std::vector<std::conditional_t<Input, input_port, output_port>>
   {
-    std::vector<std::conditional_t<Input, input_port, output_port>> portList;
+    using port_type = std::conditional_t<Input, input_port, output_port>;
+    std::vector<port_type> ports;
+    if (!configuration.accepts(transport_type::hardware))
+      return ports;
 
-    const auto add = [&](auto&& port) {
-      if (this->configuration.accepts(port.type))
-        portList.push_back(std::move(port));
-    };
+    std::unordered_map<std::string, unsigned> occurrences;
+    const auto count = Input ? midiInGetNumDevs() : midiOutGetNumDevs();
+    for (UINT index = 0; index < count; ++index)
+    {
+      std::conditional_t<Input, MIDIINCAPS, MIDIOUTCAPS> caps{};
+      MMRESULT result;
+      if constexpr (Input)
+        result = midiInGetDevCaps(index, &caps, sizeof(caps));
+      else
+        result = midiOutGetDevCaps(index, &caps, sizeof(caps));
 
-    if constexpr (Input)
-    {
-      std::size_t nDevices = midiInGetNumDevs();
-      for (std::size_t i = 0; i < nDevices; ++i)
-        add(to_in_port_info(i));
+      if (result != MMSYSERR_NOERROR)
+      {
+        // Polling and explicit enumeration can overlap or re-enter via on_error.
+        if (!reporting_error.test_and_set())
+        {
+          error_handler{}.error_impl(
+              configuration.on_error,
+              std::string(Input ? "midiInGetDevCaps" : "midiOutGetDevCaps") + "("
+                  + std::to_string(index) + ") failed: " + std::to_string(result),
+              source_location::current());
+          reporting_error.clear();
+        }
+        continue;
+      }
+
+      const auto name = ConvertToUTF8(caps.szPname);
+      const auto number = ++occurrences[name];
+      ports.push_back(port_type{
+          {.api = libremidi::API::WINDOWS_MM,
+           .client = 0,
+           .device = usb_device_identifier{.vendor_id = caps.wMid, .product_id = caps.wPid},
+           .port = index,
+           .manufacturer = "",
+           .device_name = "",
+           .port_name = name,
+           .display_name = name + " " + std::to_string(number),
+           .type = transport_type::hardware}});
     }
-    else
-    {
-      std::size_t nDevices = midiOutGetNumDevs();
-      for (std::size_t i = 0; i < nDevices; ++i)
-        add(to_out_port_info(i));
-    }
-    return portList;
+    return ports;
   }
+
+  mutable std::atomic_flag reporting_error{};
 
   static constexpr bool INPUT = true;
   static constexpr bool OUTPUT = false;
