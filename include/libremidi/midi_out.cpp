@@ -173,12 +173,20 @@ stdx::error midi_out::open_virtual_port(std::string_view portName) const
 LIBREMIDI_INLINE
 stdx::error midi_out::close_port() const
 {
-  if (auto err = m_impl->is_client_open(); err != stdx::error{})
-    return std::errc::not_connected;
+  const auto api = get_current_api();
+  const bool checked_close = api == API::COREMIDI || api == API::COREMIDI_UMP
+                             || api == API::WINDOWS_MM;
+  if (!checked_close)
+    if (auto err = m_impl->is_client_open(); err != stdx::error{})
+      return std::errc::not_connected;
 
   stdx::error ret = std::errc::operation_not_supported;
-  if (m_impl->is_port_open())
+  // Checked cleanup must also inspect resources after a failed open.
+  if (m_impl->is_port_open() || checked_close)
     ret = m_impl->close_port();
+
+  if (ret != stdx::error{})
+    return ret;
 
   m_impl->connected_ = false;
   m_impl->port_open_ = false;

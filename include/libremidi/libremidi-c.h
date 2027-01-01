@@ -238,6 +238,8 @@ LIBREMIDI_EXPORT
 int libremidi_midi_observer_free(libremidi_midi_observer_handle*);
 
 /// MIDI input API (read MIDI messages)
+// On error, *out may remain non-null if native cleanup failed. The caller must
+// retain the handle and its callback contexts until midi_in_free succeeds.
 LIBREMIDI_EXPORT
 int libremidi_midi_in_new(
     const libremidi_midi_configuration*, const libremidi_api_configuration*,
@@ -249,10 +251,17 @@ int libremidi_midi_in_is_connected(const libremidi_midi_in_handle*);
 LIBREMIDI_EXPORT
 libremidi_timestamp libremidi_midi_in_absolute_timestamp(libremidi_midi_in_handle*);
 
+// CoreMIDI, WinMM and Windows MIDI Services inputs are checked before deletion.
+// Other backends retain their existing destructor behavior.
+// Returns zero after deletion (also for null). On a negative result, the handle
+// remains valid and callback contexts must remain alive. Do not discard them.
+// Destruction through the C++ API is not covered by this checked C API contract.
 LIBREMIDI_EXPORT
 int libremidi_midi_in_free(libremidi_midi_in_handle*);
 
 /// MIDI output API (send MIDI messages)
+// On error, *out may remain non-null when rollback fails. Retain it and its
+// error callback context until midi_out_free succeeds.
 LIBREMIDI_EXPORT
 int libremidi_midi_out_new(
     const libremidi_midi_configuration*, const libremidi_api_configuration*,
@@ -276,6 +285,9 @@ LIBREMIDI_EXPORT
 int libremidi_midi_out_schedule_ump(
     libremidi_midi_out_handle*, int64_t ts, const libremidi_midi2_symbol*, size_t);
 
+// CoreMIDI byte/UMP and WinMM output cleanup is checked before deletion.
+// On failure the handle and callback contexts must remain alive. This does not
+// certify client disposal, other backends or direct C++ destruction.
 LIBREMIDI_EXPORT
 int libremidi_midi_out_free(libremidi_midi_out_handle*);
 
