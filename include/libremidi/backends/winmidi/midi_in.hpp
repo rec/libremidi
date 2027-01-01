@@ -2,6 +2,7 @@
 #include <libremidi/backends/winmidi/config.hpp>
 #include <libremidi/backends/winmidi/helpers.hpp>
 #include <libremidi/backends/winmidi/observer.hpp>
+#include <libremidi/detail/callback_lifetime.hpp>
 #include <libremidi/detail/midi_in.hpp>
 #include <libremidi/detail/midi_stream_decoder.hpp>
 #include <libremidi/detail/ump_stream.hpp>
@@ -97,6 +98,14 @@ public:
 
   stdx::error open_port(const input_port& port, std::string_view) override
   {
+    if (m_endpoint)
+      return std::errc::device_or_resource_busy;
+#if LIBREMIDI_WINMIDI_HAS_VIRTUAL_DEVICE
+    if (m_virtual)
+      return std::errc::device_or_resource_busy;
+#endif
+    m_callbacks.resume();
+    m_disconnected = false;
     auto device_id = get_if<std::string>(&port.device);
     if (!device_id)
       return std::errc::invalid_argument;
@@ -126,12 +135,13 @@ public:
               const winrt::Microsoft::Windows::Devices::Midi2::MidiMessageReceivedEventArgs& args) {
         process_message(args);
       });
+      m_event_registered = true;
   #else
       m_endpoint.as(libremidi::IID_IMidiEndpointConnectionRaw, m_raw_endpoint.put_void());
 
-      m_raw_endpoint->SetMessagesReceivedCallback(
-          &raw_callback
-      );
+      if (FAILED(m_raw_endpoint->SetMessagesReceivedCallback(&raw_callback)))
+        return std::errc::io_error;
+      m_raw_registered = true;
   #endif
 
       m_endpoint.Open();
@@ -151,6 +161,11 @@ public:
     using namespace winrt::Microsoft::Windows::Devices::Midi2;
     using namespace winrt::Microsoft::Windows::Devices::Midi2::Endpoints::Virtual;
 
+    if (m_endpoint || m_virtual)
+      return std::errc::device_or_resource_busy;
+    m_callbacks.resume();
+    m_disconnected = false;
+    m_group_filter = -1;
     auto conf = setup_virtualdevice_config(configuration.client_name, port_name, port_name, MidiFunctionBlockDirection::BlockInput);
 
     m_virtual = MidiVirtualDeviceManager::CreateVirtualDevice(conf);
@@ -174,6 +189,7 @@ public:
               const winrt::Microsoft::Windows::Devices::Midi2::MidiMessageReceivedEventArgs& args) {
         process_message(args);
       });
+      m_event_registered = true;
 
       m_endpoint.Open();
 
@@ -198,6 +214,9 @@ public:
   void process_message(
       const winrt::Microsoft::Windows::Devices::Midi2::MidiMessageReceivedEventArgs& msg)
   {
+    const callback_lifetime::scope guard{m_callbacks};
+    if (!guard.accepts_delivery())
+      return;
     static constexpr timestamp_backend_info timestamp_info{
         .has_absolute_timestamps = true,
         .absolute_is_monotonic = false,
@@ -232,6 +251,9 @@ public:
       UINT32 wordCount,
       UINT32 *ump)
   {
+    const callback_lifetime::scope guard{m_callbacks};
+    if (!guard.accepts_delivery())
+      return;
     static constexpr timestamp_backend_info timestamp_info{
         .has_absolute_timestamps = true,
         .absolute_is_monotonic = false,
@@ -250,41 +272,64 @@ public:
     {
       m_processing.on_bytes(run, ts);
       run = next_ump_group_run(words, m_group_filter);
-    } while (!run.empty());
+    } while (guard.accepts_delivery() && !run.empty());
   }
 #endif
 
   stdx::error close_port() override
   {
-    if(!m_endpoint)
-      return std::errc::not_connected;
-
+    if (!m_callbacks.begin_close())
+      return std::errc::operation_in_progress;
+    try
+    {
 #if LIBREMIDI_WINMIDI_HAS_COM_EXTENSIONS
-    if(m_raw_endpoint) {
-      m_raw_endpoint->RemoveMessagesReceivedCallback();
+      if (m_raw_registered)
+      {
+        if (FAILED(m_raw_endpoint->RemoveMessagesReceivedCallback()))
+          return std::errc::io_error;
+        m_raw_registered = false;
+      }
       m_raw_endpoint = nullptr;
-    }
-    // When no raw API: everything goes through revoke_token.
-    // Otherwise: only virtual ports.
-    else if(m_virtual)
 #endif
-      m_endpoint.MessageReceived(m_revoke_token);
-
-    m_session.DisconnectEndpointConnection(m_endpoint.ConnectionId());
+      if (m_endpoint && m_event_registered)
+      {
+        m_endpoint.MessageReceived(m_revoke_token);
+        m_event_registered = false;
+      }
+      if (m_endpoint && !m_disconnected)
+      {
+        m_session.DisconnectEndpointConnection(m_endpoint.ConnectionId());
+        m_disconnected = true;
+      }
+      if (!m_callbacks.wait_until(
+              std::chrono::steady_clock::now() + std::chrono::milliseconds{50}))
+        return std::errc::timed_out;
 
 #if LIBREMIDI_WINMIDI_HAS_VIRTUAL_DEVICE
-    if (m_virtual)
-    {
-      m_virtual.Cleanup();
-      m_virtual = nullptr;
+      if (m_virtual)
+      {
+        m_virtual.Cleanup();
+        m_virtual = nullptr;
+      }
+#endif
+      m_endpoint = nullptr;
+      return stdx::error{};
     }
-  #endif
-    return stdx::error{};
+    catch (...)
+    {
+      return std::errc::io_error;
+    }
   }
 
   virtual timestamp absolute_timestamp() const noexcept override { return {}; }
 
 private:
+  callback_lifetime m_callbacks;
+  bool m_event_registered{};
+  bool m_disconnected{};
+#if LIBREMIDI_WINMIDI_HAS_COM_EXTENSIONS
+  bool m_raw_registered{};
+#endif
   MidiSession m_session;
   winrt::event_token m_revoke_token{};
   winrt::Microsoft::Windows::Devices::Midi2::MidiEndpointConnection m_endpoint{nullptr};

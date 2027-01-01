@@ -129,30 +129,33 @@ int main()
   check(opens == 2 && closes == 3 && resets == 1, "busy close then reopen and destroy");
   check(warnings == 0, "a close that succeeds after the reset is not a warning");
 
-  // The reset does not help: the error is reported, the handle is not kept.
+  // The reset does not help: the handle is retained for a checked retry.
   script({MIDIERR_STILLPLAYING, MIDIERR_STILLPLAYING});
   {
     midi_out_winmm stuck{conf(), {}};
     check(stuck.do_open(0) == ok, "open");
     check(stuck.close_port() == from_mmerr(MIDIERR_STILLPLAYING), "still playing is reported");
     check(closes == 2 && resets == 1, "one retry only");
-    check(stuck.close_port() == ok, "nothing left to close");
-    check(stuck.do_open(0) == ok, "reopen after a failed close");
+    check(stuck.do_open(0) == std::errc::device_or_resource_busy, "close is still pending");
+    check(stuck.close_port() == ok, "retry the failed close");
+    check(stuck.do_open(0) == ok, "reopen after successful retry");
   }
-  check(opens == 2 && closes == 3 && resets == 1, "failed busy close never closes again");
+  check(opens == 2 && closes == 4 && resets == 1, "failed busy close retains ownership");
   check(warnings == 1, "failed busy close warns once");
 
-  // Any other close error: no reset, no retry, the object stays usable.
+  // Any other close error retains ownership without a reset.
   script({MMSYSERR_NOMEM});
   {
     midi_out_winmm broken{conf(), {}};
     check(broken.do_open(0) == ok, "open");
     check(broken.close_port() == from_mmerr(MMSYSERR_NOMEM), "close error is reported");
     check(closes == 1 && resets == 0, "no reset for other errors");
-    check(broken.do_open(0) == ok, "reopen after a close error");
+    check(broken.do_open(0) == std::errc::device_or_resource_busy, "close is still pending");
+    check(broken.close_port() == ok, "retry the failed close");
+    check(broken.do_open(0) == ok, "reopen after successful retry");
     check(broken.close_port() == ok, "close after reopen");
   }
-  check(opens == 2 && closes == 2 && resets == 0, "close error: no double close");
+  check(opens == 2 && closes == 3 && resets == 0, "close error retains ownership");
   check(warnings == 1, "close error warns once");
 
   script({MMSYSERR_INVALHANDLE});
@@ -161,7 +164,7 @@ int main()
     check(invalid.do_open(0) == ok, "open");
     check(invalid.close_port() == from_mmerr(MMSYSERR_INVALHANDLE), "invalid handle is reported");
   }
-  check(closes == 1 && resets == 0, "invalid handle is not closed again");
+  check(closes == 2 && resets == 0, "destructor retries an invalid handle");
 
   // Destroyed while the driver still holds buffers.
   script({MIDIERR_STILLPLAYING});
@@ -179,7 +182,7 @@ int main()
   check(closes == 2 && resets == 1, "destructor gives up after one retry");
   check(warnings == 1, "a close failure in the destructor is not silent");
 
-  // The header of a sysex is on the stack: it never stays prepared.
+  // Completed and failed submissions both release their headers.
   script({});
   {
     midi_out_winmm sender{{}, {}};
@@ -195,6 +198,6 @@ int main()
 
   check(!wrong_handle, "only the owned handle is closed or reset");
   if (failures == 0)
-    std::puts("WinMM output handle: closed once per successful open, never retained");
+    std::puts("WinMM output handles and driver buffers retain ownership on cleanup failures");
   return failures == 0 ? 0 : 1;
 }

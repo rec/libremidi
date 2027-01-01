@@ -3,6 +3,8 @@
 #include <libremidi/backends/winmm/helpers.hpp>
 #include <libremidi/backends/winmm/observer.hpp>
 #include <libremidi/detail/midi_out.hpp>
+#include <chrono>
+#include <memory>
 
 NAMESPACE_LIBREMIDI
 {
@@ -24,7 +26,13 @@ public:
     this->client_open_ = stdx::error{};
   }
 
-  ~midi_out_winmm() override { close_port(); }
+  ~midi_out_winmm() override
+  {
+    // Close a connection if it exists.
+    if (midi_out_winmm::close_port() != stdx::error{})
+      (void)pending.release(); // A direct C++ destructor cannot revoke driver ownership.
+    this->client_open_ = std::errc::not_connected;
+  }
 
   libremidi::API get_current_api() const noexcept override { return libremidi::API::WINDOWS_MM; }
 
@@ -32,7 +40,6 @@ public:
   {
     if (outHandle)
       return std::errc::device_or_resource_busy;
-
     HMIDIOUT handle{};
     MMRESULT result = midiOutOpen(&handle, portNumber, 0, 0, CALLBACK_NULL);
     if (result != MMSYSERR_NOERROR)
@@ -62,33 +69,37 @@ public:
   stdx::error close_port() override
   {
     if (!outHandle)
-      return {};
-
+      return stdx::error{};
+    if (pending)
+    {
+      const auto status = midiOutUnprepareHeader(outHandle, &pending->header, sizeof(MIDIHDR));
+      if (status != MMSYSERR_NOERROR)
+      {
+        libremidi_handle_warning(configuration, "WinMM SysEx buffer still owned by driver");
+        return from_mmerr(status);
+      }
+      pending.reset();
+    }
     auto result = midiOutClose(outHandle);
     if (result == MIDIERR_STILLPLAYING)
     {
-      // The driver still holds output buffers: get them back, then close.
       midiOutReset(outHandle);
       result = midiOutClose(outHandle);
     }
-
-    // Never keep a handle that could not be closed: the port would stay
-    // neither usable nor reopenable.
-    outHandle = nullptr;
     if (result != MMSYSERR_NOERROR)
     {
-      // The destructor has no other way to report it.
       libremidi_handle_warning(
-          configuration,
-          "error closing Windows MM MIDI output "
-          "port (midiOutClose).");
+          configuration, "error closing Windows MM MIDI output port (midiOutClose).");
       return from_mmerr(result);
     }
-    return {};
+    outHandle = nullptr;
+    return stdx::error{};
   }
 
   stdx::error send_message(const unsigned char* message, size_t size) override
   {
+    if (pending)
+      return std::errc::device_or_resource_busy;
     if (size == 0)
     {
       libremidi_handle_warning(configuration, "message argument is empty!");
@@ -98,38 +109,39 @@ public:
     if (message[0] == 0xF0)
     { // Sysex message
 
-      buffer.assign(message, message + size);
-
-      // FIXME this can be made asynchronous... see Chrome source.
-      // But need to know whe buffers are freed.
-
-      // Create and prepare MIDIHDR structure.
-      MIDIHDR sysex{};
-      sysex.lpData = (LPSTR)buffer.data();
-      sysex.dwBufferLength = size;
-      sysex.dwFlags = 0;
-      auto result = midiOutPrepareHeader(this->outHandle, &sysex, sizeof(MIDIHDR));
+      if (size > MAXDWORD)
+        return std::errc::message_size;
+      auto transfer = std::make_unique<Transfer>();
+      transfer->data.assign(message, message + size);
+      auto& header = transfer->header;
+      header.lpData = transfer->data.data();
+      header.dwBufferLength = static_cast<DWORD>(size);
+      auto result = midiOutPrepareHeader(outHandle, &header, sizeof(header));
       if (result != MMSYSERR_NOERROR)
-      {
-        libremidi_handle_error(configuration, "error preparing sysex header.");
         return from_mmerr(result);
-      }
 
-      // Send the message.
-      result = midiOutLongMsg(this->outHandle, &sysex, sizeof(MIDIHDR));
-      if (result != MMSYSERR_NOERROR)
+      pending = std::move(transfer);
+      result = midiOutLongMsg(outHandle, &header, sizeof(header));
+      // Allow for a DIN wire transfer plus a bounded driver margin.
+      const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(2)
+                            + std::chrono::microseconds(320LL * size);
+      for (;;)
       {
-        // The driver did not queue the buffer, but it is still prepared.
-        midiOutUnprepareHeader(this->outHandle, &sysex, sizeof(MIDIHDR));
-        libremidi_handle_error(configuration, "error sending sysex message.");
-        return from_mmerr(result);
-      }
-
-      // Unprepare the buffer and MIDIHDR.
-      // FIXME yuck
-      while (MIDIERR_STILLPLAYING
-             == midiOutUnprepareHeader(this->outHandle, &sysex, sizeof(MIDIHDR)))
+        const auto status = midiOutUnprepareHeader(outHandle, &header, sizeof(header));
+        if (status == MMSYSERR_NOERROR)
+        {
+          pending.reset();
+          break;
+        }
+        if (status != MIDIERR_STILLPLAYING || std::chrono::steady_clock::now() >= deadline)
+        {
+          libremidi_handle_error(configuration, "WinMM SysEx buffer still owned by driver");
+          return from_mmerr(status);
+        }
         Sleep(1);
+      }
+      if (result != MMSYSERR_NOERROR)
+        return from_mmerr(result);
     }
     else
     { // Channel or system message.
@@ -145,7 +157,7 @@ public:
       }
 
       // Pack MIDI bytes into double word.
-      DWORD packet;
+      DWORD packet{};
       std::copy_n(message, size, (unsigned char*)&packet);
 
       // Send the message immediately.
@@ -160,8 +172,13 @@ public:
   }
 
 private:
-  HMIDIOUT outHandle{}; // Null until midiOutOpen succeeds.
-  std::vector<char> buffer;
+  HMIDIOUT outHandle{}; // Handle to Midi Output Device
+  struct Transfer
+  {
+    MIDIHDR header{};
+    std::vector<char> data;
+  };
+  std::unique_ptr<Transfer> pending;
 };
 
 }

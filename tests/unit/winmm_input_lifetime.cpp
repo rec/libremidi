@@ -105,7 +105,9 @@ int main()
             [&](const libremidi::message&) {
       ++messages;
       if (closing)
-        check(closing->close_port() == stdx::error{}, "close from the callback");
+        check(
+            closing->close_port() == std::errc::operation_in_progress,
+            "close from the callback is refused");
     },
         .on_warning = [&](auto&&...) { ++warnings; },
         .ignore_sysex = false};
@@ -125,7 +127,7 @@ int main()
   }
   check(devices.size() == 1 && closed == 1 && warnings == 0, "one open, one close");
 
-  // Closed from the callback, while a buffer is being read.
+  // A self-close leaves the device usable until the control thread closes it.
   {
     midi_in_winmm in{conf(), {}};
     check(in.do_open(0) == ok, "open");
@@ -133,12 +135,13 @@ int main()
     requeued = 0;
     send_sysex(1);
     closing = nullptr;
-    check(requeued == 0, "a closed port does not queue buffers");
-    check(in.do_open(0) == ok, "reopen after a close from the callback");
+    check(requeued == 1, "an open port still queues buffers after a refused self-close");
+    check(in.close_port() == ok, "close on the control thread");
+    check(in.do_open(0) == ok, "reopen after successful close");
   }
   check(devices.size() == 3 && closed == 3 && warnings == 0, "both are closed");
 
-  // The driver never lets go: the error is reported, the port is given up.
+  // A failed close retains the driver-owned resources until a retry succeeds.
   devices.clear();
   closed = messages = 0;
   {
@@ -147,26 +150,20 @@ int main()
     close_result = unprepare_result = MIDIERR_STILLPLAYING;
     check(in.close_port() == from_mmerr(MIDIERR_STILLPLAYING), "a refused close is reported");
     check(warnings > 0, "a refused close is not silent");
+    check(in.do_open(0) == std::errc::device_or_resource_busy, "reopen while close is pending");
+    requeued = 0;
+    send_note(0);
+    send_sysex(0);
+    check(messages == 0 && requeued == 0, "retired delivery stays suppressed");
     close_result = unprepare_result = MMSYSERR_NOERROR;
-    check(in.do_open(0) == ok, "reopen after a refused close");
-
-    // The first device still runs, with the callback and buffers it was given.
-    if (devices.size() == 2)
-    {
-      requeued = 0;
-      send_note(0);
-      send_sysex(0);
-      check(messages == 0 && requeued == 0, "the abandoned device is ignored");
-      send_note(1);
-      check(messages == 1, "the new device is heard");
-    }
+    check(in.close_port() == ok, "retry succeeds");
+    check(in.do_open(0) == ok, "reopen after successful retry");
+    send_note(1);
+    check(messages == 1, "the new device is heard");
   }
-  check(closed == 1, "the new device is closed");
-  send_note(0);
-  send_sysex(0);
-  check(messages <= 1, "the abandoned device is ignored after the destruction");
+  check(closed == 2, "both devices close successfully");
 
-  // Same thing, when only the destructor closes.
+  // Destructor fallback keeps memory valid for late driver callbacks.
   devices.clear();
   messages = warnings = 0;
   {
@@ -180,6 +177,6 @@ int main()
   check(warnings == 1, "a refused close in the destructor is not silent");
 
   if (failures == 0)
-    std::puts("WinMM input: a device that refuses to close is given up safely");
+    std::puts("WinMM input: failed close can be retried and retired callbacks are ignored");
   return failures == 0 ? 0 : 1;
 }

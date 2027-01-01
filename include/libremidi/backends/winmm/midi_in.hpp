@@ -2,10 +2,10 @@
 #include <libremidi/backends/winmm/config.hpp>
 #include <libremidi/backends/winmm/helpers.hpp>
 #include <libremidi/backends/winmm/observer.hpp>
+#include <libremidi/detail/callback_lifetime.hpp>
 #include <libremidi/detail/midi_in.hpp>
 #include <libremidi/detail/midi_stream_decoder.hpp>
 
-#include <atomic>
 #include <memory>
 #include <utility>
 #include <vector>
@@ -39,58 +39,30 @@ class midi_in_winmm final
   // midi_in: they are then left to it.
   struct connection : std::enable_shared_from_this<connection>
   {
-    explicit connection(midi_in_winmm& s) noexcept
-        : self{s}
+    explicit connection(const input_configuration& conf, DWORD buffer_size)
+        : configuration{conf}
+        , buffer_size{buffer_size}
     {
+      callbacks.retire();
     }
 
-    ~connection()
+    struct buffer
     {
-      for (LPMIDIHDR hdr : sysexBuffer)
-      {
-        if (!hdr)
-          continue;
-        delete[] hdr->lpData;
-        delete hdr;
-      }
-    }
+      MIDIHDR header{};
+      std::unique_ptr<char[]> data;
+    };
 
     connection(const connection&) = delete;
     connection& operator=(const connection&) = delete;
 
-    midi_in_winmm& self; // Not to be used once closing is set
+    // Delivery state is owned by the connection, so a callback still running
+    // after failed destructor cleanup never has to access the destroyed backend.
+    const input_configuration configuration;
+    const DWORD buffer_size;
     HMIDIIN handle{};
-    std::vector<LPMIDIHDR> sysexBuffer;
-
-    // Keeps callbacks out during the setup and once a teardown has started.
-    std::atomic_bool closing{true};
-    std::atomic_int in_callback{0};
-
-    // Lets a close requested from inside the callback skip the wait it would
-    // otherwise deadlock on.
-    std::atomic<DWORD> callback_thread{};
-  };
-
-  // Registers the callback with do_close(), which waits for the count to reach
-  // zero before it touches anything the callback may be using.
-  struct callback_guard
-  {
-    explicit callback_guard(connection& c) noexcept
-        : device{c}
-    {
-      device.callback_thread.store(GetCurrentThreadId());
-      device.in_callback.fetch_add(1);
-    }
-    ~callback_guard()
-    {
-      device.in_callback.fetch_sub(1);
-      device.callback_thread.store(0);
-    }
-
-    callback_guard(const callback_guard&) = delete;
-    callback_guard& operator=(const callback_guard&) = delete;
-
-    connection& device;
+    std::vector<buffer> sysexBuffer;
+    callback_lifetime callbacks;
+    midi1::input_state_machine processing{configuration};
   };
 
 public:
@@ -117,7 +89,12 @@ public:
   ~midi_in_winmm() override
   {
     // Close a connection if it exists.
-    midi_in_winmm::close_port();
+    if (midi_in_winmm::close_port() != stdx::error{} && device)
+    {
+      device->callbacks.retire();
+      if (device->handle)
+        leak(device);
+    }
 
     if (this->client_open_ == stdx::error{})
       DeleteCriticalSection(&(this->_mutex));
@@ -133,7 +110,8 @@ public:
       return std::errc::device_or_resource_busy;
     }
 
-    auto opened = std::make_shared<connection>(*this);
+    auto opened = std::make_shared<connection>(
+        configuration, static_cast<DWORD>(configuration.sysex_buffer_size));
     MMRESULT result = midiInOpen(
         &opened->handle, portNumber, std::bit_cast<DWORD_PTR>(&midiInputCallback),
         std::bit_cast<DWORD_PTR>(opened.get()), CALLBACK_FUNCTION);
@@ -148,17 +126,15 @@ public:
 
     // Allocate and init the sysex buffers.
     const auto bufferCount = static_cast<std::size_t>(configuration.sysex_buffer_count);
-    sysexBuffer.assign(bufferCount, nullptr);
+    sysexBuffer.resize(bufferCount);
     for (std::size_t i = 0; i < bufferCount; ++i)
     {
       // WinMM requires the reserved members to be zeroed.
-      auto* const hdr = new MIDIHDR{};
-      sysexBuffer[i] = hdr;
-
-      hdr->lpData = new char[configuration.sysex_buffer_size];
-      hdr->dwBufferLength = static_cast<DWORD>(configuration.sysex_buffer_size);
-      hdr->dwUser = i; // We use the dwUser parameter as buffer indicator
-      hdr->dwFlags = 0;
+      auto& slot = sysexBuffer[i];
+      auto* const hdr = &slot.header;
+      slot.data = std::make_unique<char[]>(device->buffer_size);
+      hdr->lpData = slot.data.get();
+      hdr->dwBufferLength = device->buffer_size;
 
       result = midiInPrepareHeader(handle, hdr, sizeof(MIDIHDR));
       if (result != MMSYSERR_NOERROR)
@@ -185,10 +161,10 @@ public:
     }
 
     // Everything the callback may touch is now in place.
-    this->device->closing.store(false);
+    midi_start_timestamp = std::chrono::steady_clock::now();
+    this->device->callbacks.resume();
 
     result = midiInStart(handle);
-    midi_start_timestamp = std::chrono::steady_clock::now();
     if (result != MMSYSERR_NOERROR)
     {
       libremidi_handle_error(configuration, "error starting Windows MM MIDI input port.");
@@ -217,6 +193,8 @@ public:
     // have been initialized, so this check has to come before the locking.
     if (!this->device)
       return stdx::error{};
+    if (!this->device->callbacks.begin_close())
+      return std::errc::operation_in_progress;
 
     EnterCriticalSection(&(this->_mutex));
     const scoped_leave leave{this->_mutex};
@@ -232,47 +210,29 @@ private:
   // write into freed memory, which surfaces much later as heap corruption in an
   // unrelated allocation.
   //
-  // The port is given up in any case: there is nothing more to do about a driver
-  // that refuses to close, and keeping it would prevent opening another one.
+  // Keep the connection through a failed close so a checked caller can retry.
   //
   // Must be called with _mutex held.
   stdx::error do_close()
   {
-    const std::shared_ptr<connection> closed = std::exchange(this->device, nullptr);
-    closed->closing.store(true);
-
+    const auto& closed = this->device;
     const HMIDIIN handle = closed->handle;
-    midiInStop(handle);
-    midiInReset(handle);
+    if (handle)
+    {
+      midiInStop(handle);
+      midiInReset(handle);
+    }
 
     // Sleep(1) lasts a timer tick, ~15.6ms unless something in the process
     // raised the resolution, so bound the teardown by a deadline rather than by
     // a number of tries.
     const auto deadline = std::chrono::steady_clock::now() + close_timeout;
 
-    // Wait out the callbacks still running: they may be reading the buffers we
-    // are about to free. This pairs with the fetch_add in callback_guard, and
-    // both sides need sequential consistency - the callback registers before it
-    // reads `closing`, so either it is counted here or it sees the store and
-    // gives up.
-    //
-    // Note what this deliberately is not: a lock. Holding one across the user's
-    // message callback would invert against any lock the closing thread already
-    // holds - which, in a host tearing a device down, is not hypothetical.
-    // Waiting can only cost the deadline.
-    bool quiesced = true;
-    if (closed->callback_thread.load() != GetCurrentThreadId())
-    {
-      while (closed->in_callback.load() != 0)
-      {
-        if (std::chrono::steady_clock::now() >= deadline)
-        {
-          quiesced = false;
-          break;
-        }
-        SwitchToThread();
-      }
-    }
+    // Let callbacks finish before unpreparing headers whenever possible.
+    // A timeout still permits native close because the connection retains
+    // the buffers until the final drain.
+    if (handle)
+      closed->callbacks.wait_until(deadline);
 
     const auto retry_while_playing = [deadline](auto&& fn) {
       for (;;)
@@ -284,10 +244,11 @@ private:
       }
     };
 
-    for (LPMIDIHDR hdr : closed->sysexBuffer)
+    for (auto& slot : closed->sysexBuffer)
     {
       // do_open() may have failed halfway through preparing the buffers.
-      if (!hdr || !(hdr->dwFlags & MHDR_PREPARED))
+      auto* const hdr = &slot.header;
+      if (!handle || !(hdr->dwFlags & MHDR_PREPARED))
         continue;
 
       const MMRESULT res = retry_while_playing(
@@ -300,13 +261,11 @@ private:
             "port (midiInUnprepareHeader).");
     }
 
-    const MMRESULT close_res = retry_while_playing([&] { return midiInClose(handle); });
+    const MMRESULT close_res
+        = handle ? retry_while_playing([&] { return midiInClose(handle); }) : MMSYSERR_NOERROR;
 
     if (close_res != MMSYSERR_NOERROR)
     {
-      // The device is still open: it may keep writing into the buffers and
-      // calling us back.
-      leak(closed);
       libremidi_handle_warning(
           configuration,
           "error closing Windows MM MIDI input "
@@ -314,19 +273,20 @@ private:
       return from_mmerr(close_res);
     }
 
-    if (!quiesced)
+    closed->handle = nullptr;
+
+    // Unregister the native source before the final drain so it cannot start
+    // another callback between a successful drain and releasing the context.
+    if (!closed->callbacks.wait_until(deadline))
     {
-      // A callback is wedged somewhere in user code and may still be reading
-      // the buffers. The device is closed so no further ones can start, but
-      // these cannot be reclaimed.
-      leak(closed);
       libremidi_handle_warning(
           configuration,
           "timed out waiting for the Windows MM MIDI input "
-          "callback: leaking the sysex buffers.");
+          "callback.");
       return std::errc::timed_out;
     }
 
+    this->device.reset();
     return stdx::error{};
   }
 
@@ -380,23 +340,20 @@ private:
   }
 
   static void CALLBACK midiInputCallback(
-      HMIDIIN /*hmin*/, UINT inputStatus, DWORD_PTR instancePtr, DWORD_PTR midiMessage,
+      HMIDIIN hmin, UINT inputStatus, DWORD_PTR instancePtr, DWORD_PTR midiMessage,
       DWORD_PTR timestamp)
   {
-    if (inputStatus != MIM_DATA && inputStatus != MIM_LONGDATA && inputStatus != MIM_LONGERROR)
+    if (inputStatus != MIM_ERROR && inputStatus != MIM_DATA && inputStatus != MIM_LONGDATA
+        && inputStatus != MIM_LONGERROR)
       return;
 
     // The user code called below may close the port: keep the connection alive
     // until the guard is released.
     const auto device = reinterpret_cast<connection*>(instancePtr)->shared_from_this();
 
-    // Registering before reading `closing` is what makes do_close() wait for
-    // this callback instead of racing it.
-    const callback_guard guard{*device};
-    if (device->closing.load())
+    const callback_lifetime::scope guard{device->callbacks};
+    if (!guard.accepts_delivery())
       return;
-
-    auto& self = device->self;
 
     static constexpr timestamp_backend_info timestamp_info{
         .has_absolute_timestamps = true,
@@ -404,8 +361,13 @@ private:
         .has_samples = false,
     };
 
-    const auto to_ns = [timestamp] { return timestamp * 1'000'000; };
+    const auto to_ns = [timestamp] { return static_cast<int64_t>(timestamp) * 1'000'000; };
 
+    if (inputStatus == MIM_ERROR)
+    {
+      error_handler{}.libremidi_handle_error(device->configuration, "WinMM invalid input message");
+      return;
+    }
     if (inputStatus == MIM_DATA)
     {
       // Channel or system message
@@ -415,9 +377,9 @@ private:
       // Make sure the first byte is a status byte.
       if (message[0] & 0x80)
       {
-        self.m_processing.on_bytes(
+        device->processing.on_bytes(
             {message, message + bytes_for_message(message[0])},
-            self.m_processing.timestamp<timestamp_info>(to_ns, 0));
+            device->processing.timestamp<timestamp_info>(to_ns, 0));
       }
       return;
     }
@@ -425,25 +387,32 @@ private:
     // Sysex message ( MIM_LONGDATA or MIM_LONGERROR )
     auto* const sysex = reinterpret_cast<MIDIHDR*>(midiMessage);
 
-    // dwUser comes back from the driver: only trust it if it still designates
-    // one of our own buffers.
-    const auto index = static_cast<std::size_t>(sysex->dwUser);
-    if (index >= device->sysexBuffer.size() || device->sysexBuffer[index] != sysex)
+    // Recognize the driver-provided pointer before dereferencing it.
+    const auto slot = std::ranges::find_if(device->sysexBuffer, [=](const auto& candidate) {
+      return &candidate.header == sysex;
+    });
+    if (slot == device->sysexBuffer.end() || sysex->lpData != slot->data.get()
+        || sysex->dwBytesRecorded > device->buffer_size || sysex->dwBufferLength != device->buffer_size)
+    {
+      error_handler{}.libremidi_handle_error(device->configuration, "WinMM invalid SysEx buffer");
       return;
+    }
 
+    const auto recorded = sysex->dwBytesRecorded;
     if (inputStatus == MIM_LONGERROR)
     {
-      self.m_processing.reset();
+      device->processing.reset();
+      error_handler{}.libremidi_handle_error(device->configuration, "WinMM lost SysEx input");
     }
-    else if (!self.configuration.ignore_sysex)
+    else if (!device->configuration.ignore_sysex)
     {
-      if (sysex->dwBytesRecorded > 0)
+      if (recorded > 0)
       {
         const auto sysex_bytes = reinterpret_cast<uint8_t*>(sysex->lpData);
 
-        self.m_processing.on_bytes(
-            {sysex_bytes, sysex_bytes + sysex->dwBytesRecorded},
-            self.m_processing.timestamp<timestamp_info>(to_ns, 0));
+        device->processing.on_bytes(
+            {sysex_bytes, sysex_bytes + recorded},
+            device->processing.timestamp<timestamp_info>(to_ns, 0));
       }
     }
 
@@ -456,16 +425,13 @@ private:
     // avoid requeueing it, else the computer suddenly reboots after
     // one or two minutes.
     //
-    // The closing check is not redundant: on_bytes() above ran user code, which
-    // may have closed the port from this very thread and freed the header we
-    // are about to requeue.
-    if (!device->closing.load() && sysex->dwBytesRecorded > 0)
+    // Delivery may have been retired while user code was running.
+    if (guard.accepts_delivery() && recorded > 0)
     {
-      if (midiInAddBuffer(device->handle, sysex, sizeof(MIDIHDR)) != MMSYSERR_NOERROR)
+      if (midiInAddBuffer(hmin, sysex, sizeof(MIDIHDR)) != MMSYSERR_NOERROR)
       {
-        LIBREMIDI_LOG(
-            "error sending sysex to "
-            "Midi device!!");
+        error_handler{}.libremidi_handle_error(
+            device->configuration, "WinMM could not requeue SysEx input");
       }
     }
   }
@@ -481,8 +447,6 @@ private:
   CRITICAL_SECTION _mutex;
 
   std::chrono::steady_clock::time_point midi_start_timestamp;
-
-  midi1::input_state_machine m_processing{this->configuration};
 };
 
 }
