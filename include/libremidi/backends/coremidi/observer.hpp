@@ -124,8 +124,15 @@ public:
       return {};
 
     SInt32 unique_id;
-    if (MIDIObjectGetIntegerProperty(obj, kMIDIPropertyUniqueID, &unique_id) != noErr)
-      return {}; // The endpoint may already be gone when processing an add.
+    if (const auto status = MIDIObjectGetIntegerProperty(obj, kMIDIPropertyUniqueID, &unique_id);
+        status != noErr)
+    {
+      // The endpoint may already be gone when processing an add.
+      libremidi_handle_error(
+          configuration, "could not read CoreMIDI port unique ID (object="
+                             + std::to_string(obj) + ", OSStatus=" + std::to_string(status) + ")");
+      return {};
+    }
 
     return Port{
         {.api = get_current_api(),
