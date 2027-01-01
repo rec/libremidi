@@ -1,5 +1,6 @@
 #pragma once
 #include <libremidi/backends/coremidi/error_domain.hpp>
+#include <libremidi/backends/coremidi/notifications.hpp>
 #include <libremidi/detail/memory.hpp>
 #include <libremidi/detail/midi_api.hpp>
 #include <libremidi/error_handler.hpp>
@@ -241,6 +242,12 @@ locate_object(auto& self, const port_information& info, MIDIObjectType requested
   return object;
 }
 
+// The retained first client receives topology changes on its continuously running loop.
+inline OSStatus ensure_coremidi_client_keeper()
+{
+  return coremidi_notifications::instance().ensure();
+}
+
 // A structure to hold variables related to the CoreMIDI API
 // implementation.
 struct coremidi_data
@@ -248,9 +255,13 @@ struct coremidi_data
   MIDIClientRef client{};
   MIDIPortRef port{};
   MIDIEndpointRef endpoint = 0;
+  bool endpoint_disposed{};
+  uint64_t removal_sequence{};
 
   [[nodiscard]] OSStatus init_client(auto& configuration)
   {
+    if (const auto result = ensure_coremidi_client_keeper(); result != noErr)
+      return result;
     if (configuration.context)
     {
       client = *configuration.context;
@@ -267,7 +278,7 @@ struct coremidi_data
   void close_client(auto& self)
   {
     self.client_open_ = std::errc::not_connected;
-    if (!self.configuration.context)
+    if (self.client && !self.configuration.context)
       MIDIClientDispose(self.client);
   }
 
@@ -340,13 +351,25 @@ struct coremidi_data
   {
     if (this->endpoint)
     {
-      MIDIEndpointDispose(this->endpoint);
+      auto& notifications = coremidi_notifications::instance();
+      if (!endpoint_disposed)
+      {
+        removal_sequence = notifications.mark();
+        if (auto status = MIDIEndpointDispose(this->endpoint); status != noErr)
+          return from_osstatus(status);
+        endpoint_disposed = true;
+      }
+      if (auto result = notifications.wait(removal_sequence, endpoint, kMIDIMsgObjectRemoved);
+          result != stdx::error{})
+        return result;
       this->endpoint = 0;
+      endpoint_disposed = false;
     }
 
     if (this->port)
     {
-      MIDIPortDispose(this->port);
+      if (auto status = MIDIPortDispose(this->port); status != noErr)
+        return from_osstatus(status);
       this->port = 0;
     }
 

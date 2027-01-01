@@ -117,6 +117,11 @@ if(LIBREMIDI_HAS_COREMIDI)
   target_link_libraries(coremidi_properties_test PRIVATE libremidi Catch2::Catch2WithMain)
   add_test(NAME coremidi_properties_test COMMAND coremidi_properties_test)
 
+  add_executable(coremidi_keeper_test tests/unit/coremidi_keeper.cpp)
+  target_link_libraries(coremidi_keeper_test PRIVATE libremidi Catch2::Catch2WithMain)
+  add_test(NAME coremidi_keeper_test COMMAND coremidi_keeper_test)
+  set_tests_properties(coremidi_keeper_test PROPERTIES TIMEOUT 20)
+
   add_executable(coremidi_observer_test tests/integration/coremidi_observer.cpp)
   target_link_libraries(coremidi_observer_test PRIVATE libremidi Catch2::Catch2WithMain)
   add_test(NAME coremidi_observer_test COMMAND coremidi_observer_test)

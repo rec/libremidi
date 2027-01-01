@@ -34,6 +34,13 @@ public:
     if (configuration.client_name.empty())
       configuration.client_name = "libremidi observer";
 
+    if (const auto result = ensure_coremidi_client_keeper(); result != noErr)
+    {
+      libremidi_handle_error(
+          this->configuration, "error creating CoreMIDI client keeper: " + std::to_string(result));
+      return;
+    }
+
     if (!configuration.has_callbacks())
       return;
 
@@ -169,7 +176,11 @@ public:
       update(obj, outputs, configuration.output_added, configuration.output_removed);
   }
 
-  ~observer_core() { MIDIClientDispose(this->client); }
+  ~observer_core()
+  {
+    if (this->client)
+      MIDIClientDispose(this->client);
+  }
 
 private:
   // MIDIClientCreate delivers notifications on the creating thread's run loop.
