@@ -53,18 +53,8 @@ public:
     observer_winmm obs{{}, winmm_observer_configuration{}};
     auto ports = obs.get_output_ports();
 
-    // First check with the display name, e.g. MIDI KEYBOARD 2 will match MIDI KEYBOARD 2
-    for (auto& port : ports)
-    {
-      if (p.display_name == port.display_name)
-        return do_open(port.port);
-    }
-    // If nothing is found, try to check with the raw name
-    for (auto& port : ports)
-    {
-      if (p.port_name == port.port_name)
-        return do_open(port.port);
-    }
+    if (matches_winmm_snapshot(p, ports))
+      return do_open(static_cast<unsigned int>(p.port));
     libremidi_handle_error(configuration, "port not found: " + p.port_name);
     return std::errc::invalid_argument;
   }
